@@ -1,0 +1,69 @@
+name: pr2-rag
+
+x-app: &app
+  image: pr2-rag-app:local
+  build:
+    context: .
+    dockerfile: app/Dockerfile
+
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.2-pg17-bookworm
+    environment:
+      POSTGRES_DB: rag
+      POSTGRES_USER: rag
+      POSTGRES_PASSWORD: rag_demo
+    volumes:
+      - database:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rag -d rag -h 127.0.0.1"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  models:
+    <<: *app
+    command: ["python", "download_models.py"]
+    volumes:
+      - models:/models
+
+  llm:
+    image: ghcr.io/ggml-org/llama.cpp:server@sha256:ce3817b50dae557848c3a5b7df6264f25b08792c9fc39d35b4e67e1d19b15b20
+    depends_on:
+      models:
+        condition: service_completed_successfully
+    command: ["--model", "/models/qwen2.5-1.5b-instruct-q4_k_m.gguf", "--host", "0.0.0.0", "--port", "8080", "--ctx-size", "4096", "--parallel", "1", "--threads", "3", "--threads-batch", "3", "--n-gpu-layers", "0"]
+    volumes:
+      - models:/models:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+
+  rag:
+    <<: *app
+    command: ["uvicorn", "rag:app", "--host", "0.0.0.0", "--port", "8000"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      llm:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://rag:rag_demo@postgres:5432/rag
+      LLM_URL: http://llm:8080
+      TOKENIZERS_PARALLELISM: "false"
+    ports:
+      - "127.0.0.1:8092:8000"
+    volumes:
+      - models:/models:ro
+      - ${CORPUS_DIR:-./demo/corpus}:/corpus:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 4s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  database:
+  models:
